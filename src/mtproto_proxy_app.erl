@@ -66,8 +66,74 @@ maybe_init_metric_backend() ->
 
 
 prep_stop(State) ->
-    [stop_proxy(Where) || Where <- application:get_env(?APP, ports, [])],
+    %% Graceful shutdown:
+    %% 1) Suspend listeners — closes the listening socket so no new TCP can
+    %%    arrive, but keeps existing connection handlers alive. ranch:stop_listener
+    %%    would kill them immediately, defeating the drain.
+    %% 2) Wait up to `shutdown_drain_seconds` for active upstream sessions
+    %%    to terminate naturally (Telegram clients close their TCP when
+    %%    they switch to a new app state, etc.).
+    %% 3) Stop listeners for real and let supervisors finish the rest.
+    Ports = application:get_env(?APP, ports, []),
+    [suspend_proxy(Where) || Where <- Ports],
+    DrainSec = application:get_env(?APP, shutdown_drain_seconds, 30),
+    case DrainSec > 0 of
+        true ->
+            ?LOG_INFO("Listeners suspended; draining active connections for up to ~ps", [DrainSec]),
+            drain_connections(DrainSec);
+        false ->
+            ok
+    end,
+    [stop_proxy(Where) || Where <- Ports],
     State.
+
+suspend_proxy(#{name := Name}) ->
+    %% suspend_listener closes the listening socket so no new connections
+    %% are accepted, but does NOT touch already-accepted connections.
+    %% Returns ok | {error, not_found}.
+    case erlang:function_exported(ranch, suspend_listener, 1) of
+        true -> catch ranch:suspend_listener(Name);
+        false ->
+            %% Older ranch — fall back to setting max_connections to 0,
+            %% which causes new accepts to block but leaves handlers alone.
+            catch ranch:set_max_connections(Name, 0)
+    end.
+
+%% Poll Ranch listener stats once a second; exit early when no active
+%% connections remain. Returns the number of seconds we actually waited.
+drain_connections(MaxSeconds) ->
+    drain_connections(MaxSeconds, MaxSeconds).
+
+drain_connections(0, MaxSeconds) ->
+    Remaining = ranch_active_connections(),
+    ?LOG_WARNING(
+       "Drain window of ~ps exhausted; ~p connection(s) still active, terminating",
+       [MaxSeconds, Remaining]),
+    ok;
+drain_connections(Left, MaxSeconds) ->
+    case ranch_active_connections() of
+        0 ->
+            Waited = MaxSeconds - Left,
+            ?LOG_INFO("Drain complete after ~ps (no active connections)", [Waited]),
+            ok;
+        N ->
+            %% Log every 5 seconds so operators can see progress.
+            (Left rem 5 =:= 0) andalso
+                ?LOG_INFO("Draining: ~p active connection(s), ~ps left", [N, Left]),
+            timer:sleep(1000),
+            drain_connections(Left - 1, MaxSeconds)
+    end.
+
+ranch_active_connections() ->
+    %% mtp_listeners() returns the proxy's ranch listeners; sum their
+    %% all_connections counts. If ranch is already gone (e.g. stopped),
+    %% return 0 so we don't loop on a missing process.
+    try
+        lists:sum(
+          [maps:get(all_connections, Info, 0)
+           || {_Name, Info} <- mtp_listeners()])
+    catch _:_ -> 0
+    end.
 
 
 stop(_State) ->
