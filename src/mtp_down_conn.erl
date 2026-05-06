@@ -38,6 +38,15 @@
 -define(MAX_CODEC_BUFFERS, 5 * 1024 * 1024).
 -define(DEFAULT_CLIENTS_PER_CONN, 300).
 
+%% Application-level idle watchdog. TCP keepalive (40s/40s/5 = 200s) is too
+%% slow at catching dead-but-not-RST connections caused by DPI/NAT silently
+%% dropping the flow. We re-check active downstreams every IDLE_CHECK_MS
+%% and if no traffic seen for IDLE_THRESHOLD_MS we force the socket closed,
+%% which triggers the existing tcp_closed -> migrate path so upstream
+%% clients move to a healthy downstream within a couple of seconds.
+-define(IDLE_CHECK_MS, 30000).
+-define(IDLE_THRESHOLD_MS_DEFAULT, 60000).
+
 %% Linux raw socket option constants for TCP keepalive tuning.
 %% Named options (keepidle/keepintvl/keepcnt) require OTP 28.3+ (Kernel 10.5);
 %% raw options work on OTP 25+ on any Linux kernel.
@@ -82,7 +91,9 @@
                   non_neg_integer() | undefined},
                 pool :: pid(),
                 dc_id :: mtp_config:dc_id(),
-                netloc :: mtp_config:netloc() | undefined   % telegram server ip:port
+                netloc :: mtp_config:netloc() | undefined,  % telegram server ip:port
+                last_activity_ms = 0 :: integer(),          % monotonic ms of last tcp event
+                idle_threshold_ms :: pos_integer() | infinity
                }).
 
 start_link(Pool, DcId) ->
@@ -118,9 +129,14 @@ init([Pool, DcId]) ->
     BpOpts = application:get_env(?APP, downstream_backpressure, #{}),
     UpsPerDown = application:get_env(?APP, clients_per_dc_connection, ?DEFAULT_CLIENTS_PER_CONN),
     BackpressureConf = build_backpressure_conf(UpsPerDown, BpOpts),
+    IdleMs = application:get_env(?APP, downstream_idle_threshold_ms,
+                                 ?IDLE_THRESHOLD_MS_DEFAULT),
+    schedule_idle_check(),
     {ok, #state{backpressure_conf = BackpressureConf,
                 pool = Pool,
-                dc_id = DcId}}.
+                dc_id = DcId,
+                last_activity_ms = monotonic_ms(),
+                idle_threshold_ms = IdleMs}}.
 
 handle_call({send, Data}, {Upstream, _}, State) ->
     {Res, State1} = handle_send(Data, Upstream, State),
@@ -165,7 +181,7 @@ handle_info({tcp, Sock, Data}, #state{sock = Sock, dc_id = DcId} = S) ->
     mtp_metric:histogram_observe([?APP, tracker_packet_size, bytes], byte_size(Data), #{labels => [downstream]}),
     {ok, S1} = handle_downstream_data(Data, S),
     activate_if_no_overflow(S1),
-    {noreply, S1};
+    {noreply, S1#state{last_activity_ms = monotonic_ms()}};
 handle_info({tcp_closed, Sock}, #state{sock = Sock, upstreams = Ups, pool = Pool} = State) ->
     case map_size(Ups) of
         0 ->
@@ -209,7 +225,33 @@ handle_info(handshake_timeout, #state{stage = Stage, dc_id = DcId} = St) ->
               [mtproto_proxy, me_handshake_timeout, total], 1,
               #{labels => [DcId]}),
             {stop, {downstream_handshake_timeout, DcId, Stage}, St}
-    end.
+    end;
+handle_info(idle_check, #state{stage = tunnel,
+                               last_activity_ms = Last,
+                               idle_threshold_ms = Threshold,
+                               upstreams = Ups,
+                               sock = Sock,
+                               dc_id = DcId} = St) ->
+    schedule_idle_check(),
+    case map_size(Ups) > 0 andalso (monotonic_ms() - Last) > Threshold of
+        true ->
+            ?LOG_WARNING(
+               "Downstream dc=~w idle for ~bms with ~p active client(s); "
+               "forcing reconnect to evict potentially stuck flow",
+               [DcId, monotonic_ms() - Last, map_size(Ups)]),
+            mtp_metric:count_inc(
+              [?APP, me_idle_recovery, total], 1, #{labels => [DcId]}),
+            %% Closing socket triggers tcp_closed handler, which migrates
+            %% upstreams to a healthy downstream.
+            catch gen_tcp:close(Sock),
+            {noreply, St};
+        false ->
+            {noreply, St}
+    end;
+handle_info(idle_check, State) ->
+    %% Not in tunnel stage yet; handshake_timeout is the relevant timer.
+    schedule_idle_check(),
+    {noreply, State}.
 
 
 terminate({shutdown, downstream_migrated}, _State) ->
@@ -656,6 +698,12 @@ get_external_ip(Sock) ->
         undefined ->
             {MyIp, MyPort}
     end.
+
+monotonic_ms() ->
+    erlang:monotonic_time(millisecond).
+
+schedule_idle_check() ->
+    erlang:send_after(?IDLE_CHECK_MS, self(), idle_check).
 
 
 -ifdef(TEST).

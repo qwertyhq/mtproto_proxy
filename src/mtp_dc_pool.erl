@@ -38,6 +38,21 @@
 -define(DEFAULT_INIT_CONNS, 2).
 -define(DEFAULT_CLIENTS_PER_CONN, 300).
 
+%% Circuit breaker — fail-fast when a Telegram DC is misbehaving so that
+%% a single broken DC doesn't soak up handshake-timeout budget for the
+%% other 4 DCs. State machine:
+%%
+%%   closed     -- normal: new downstreams attempted on demand
+%%   open       -- DC marked bad: no new attempts for CB_COOLDOWN_MS
+%%   half_open  -- one probe attempt allowed; success -> closed,
+%%                                              failure -> open again
+%%
+%% Existing downstreams are NOT touched — Telegram clients are pinned to
+%% a particular DC by their auth_key_id and we cannot redirect them. The
+%% breaker only governs whether we attempt to OPEN new connections.
+-define(CB_FAILURE_THRESHOLD, 5).
+-define(CB_COOLDOWN_MS, 30000).
+
 -type upstream() :: mtp_handler:handle().
 -type downstream() :: mtp_down_conn:handle().
 -type ds_store() :: psq:psq().
@@ -45,7 +60,9 @@
                     n_upstreams := non_neg_integer(),
                     min := non_neg_integer(),
                     max := non_neg_integer(),
-                    dc_id := mtp_config:dc_id()}.
+                    dc_id := mtp_config:dc_id(),
+                    cb_state => closed | open | half_open,
+                    cb_failures => non_neg_integer()}.
 
 -record(state,
         {dc_id :: mtp_config:dc_id(),
@@ -57,7 +74,11 @@
          %% number of connections
          %% Should be relatively small
          downstreams :: ds_store(),
-         downstream_monitors = #{} :: #{reference() => downstream()}
+         downstream_monitors = #{} :: #{reference() => downstream()},
+         %% Circuit breaker — see CB_* defines above.
+         cb_state = closed :: closed | open | half_open,
+         cb_failures = 0 :: non_neg_integer(),
+         cb_opened_at_ms = 0 :: integer()
         }).
 
 %%%===================================================================
@@ -138,7 +159,9 @@ handle_call(add_connection, _From, State) ->
 handle_call(status, _From, #state{downstreams = Ds,
                                   upstreams = Us,
                                   pending_downstreams = Pending,
-                                  dc_id = DcId} = State) ->
+                                  dc_id = DcId,
+                                  cb_state = CbState,
+                                  cb_failures = CbFails} = State) ->
     %% NActive: downstreams with at least one upstream client (routing).
     %% NWarm:   downstreams with zero upstreams (idle but established).
     {NDowns, NUps, Min, Max, NActive, NWarm} =
@@ -157,7 +180,9 @@ handle_call(status, _From, #state{downstreams = Ds,
               n_downstreams_pending => length(Pending),
               min => Min,
               max => Max,
-              dc_id => DcId}, State}.
+              dc_id => DcId,
+              cb_state => CbState,
+              cb_failures => CbFails}, State}.
 
 handle_cast({return, Upstream}, State) ->
     {noreply, handle_return(Upstream, State)};
@@ -185,8 +210,9 @@ handle_connected(Pid, #state{pending_downstreams = Pending,
                              downstreams = Ds} = St) ->
     Pending1 = lists:delete(Pid, Pending),
     Downstreams1 = ds_add_downstream(Pid, Ds),
-    St#state{pending_downstreams = Pending1,
-             downstreams = Downstreams1}.
+    cb_record_success(
+      St#state{pending_downstreams = Pending1,
+               downstreams = Downstreams1}).
 
 handle_get(Upstream, Opts, #state{downstreams = Ds,
                                   upstreams = Us} = St) ->
@@ -260,18 +286,21 @@ handle_down(MonRef, Pid, Reason, #state{downstreams = Ds,
                 {Pid, DsM1} ->
                     Pending1 = lists:delete(Pid, Pending),
                     Ds1 = ds_remove(Pid, Ds),
-                    case Reason of
-                        {shutdown, downstream_socket_closed} ->
-                            ?LOG_INFO("Downstream=~p closed (no active clients)", [Pid]);
-                        {shutdown, downstream_migrated} ->
-                            ?LOG_INFO("Downstream=~p finished migrating clients", [Pid]);
-                        _ ->
-                            ?LOG_ERROR("Downstream=~p is down. reason=~p", [Pid, Reason])
-                    end,
-                    maybe_restart_connection(
-                      St#state{pending_downstreams = Pending1,
-                               downstreams = Ds1,
-                               downstream_monitors = DsM1});
+                    St1 = St#state{pending_downstreams = Pending1,
+                                   downstreams = Ds1,
+                                   downstream_monitors = DsM1},
+                    St2 = case Reason of
+                              {shutdown, downstream_socket_closed} ->
+                                  ?LOG_INFO("Downstream=~p closed (no active clients)", [Pid]),
+                                  St1;
+                              {shutdown, downstream_migrated} ->
+                                  ?LOG_INFO("Downstream=~p finished migrating clients", [Pid]),
+                                  St1;
+                              _ ->
+                                  ?LOG_ERROR("Downstream=~p is down. reason=~p", [Pid, Reason]),
+                                  cb_record_failure(St1, Reason)
+                          end,
+                    maybe_restart_connection(St2);
                 _ ->
                     ?LOG_WARNING("Unexpected DOWN. ref=~p, pid=~p, reason=~p", [MonRef, Pid, Reason]),
                     St
@@ -317,10 +346,27 @@ connect_many(ToSpawn, St) ->
               connect(S)
       end, St, lists:seq(1, ToSpawn)).
 
-%% Initiate new async connection
-connect(#state{pending_downstreams = Pending,
-               downstream_monitors = DsM,
+%% Initiate new async connection. When the circuit breaker is open we
+%% short-circuit here — no point spawning down_conn workers that will
+%% just timeout on TCP connect; those timeouts are exactly what the
+%% breaker is trying to avoid forcing onto end users.
+connect(#state{cb_state = open,
+               cb_opened_at_ms = OpenedAt,
                dc_id = DcId} = St) ->
+    case monotonic_ms() - OpenedAt >= ?CB_COOLDOWN_MS of
+        true ->
+            ?LOG_INFO("dc=~w circuit cooldown elapsed; transitioning to half_open",
+                      [DcId]),
+            do_connect_step(St#state{cb_state = half_open});
+        false ->
+            St
+    end;
+connect(St) ->
+    do_connect_step(St).
+
+do_connect_step(#state{pending_downstreams = Pending,
+                       downstream_monitors = DsM,
+                       dc_id = DcId} = St) ->
     Pid = do_connect(DcId),
     MonRef = erlang:monitor(process, Pid),
     St#state{pending_downstreams = [Pid | Pending],
@@ -401,3 +447,51 @@ ds_return(Pid, St) ->
 -spec ds_remove(downstream(), ds_store()) -> ds_store().
 ds_remove(Downstream, St) ->
     pid_psq:delete(Downstream, St).
+
+%%
+%% Circuit breaker
+%%
+
+cb_record_failure(#state{cb_state = closed,
+                         cb_failures = N,
+                         dc_id = DcId} = St, Reason) ->
+    case N + 1 >= ?CB_FAILURE_THRESHOLD of
+        true ->
+            ?LOG_WARNING(
+               "dc=~w circuit OPEN after ~p consecutive failures (last reason=~p); "
+               "no new connection attempts for ~bms",
+               [DcId, N + 1, Reason, ?CB_COOLDOWN_MS]),
+            mtp_metric:count_inc(
+              [?APP, dc_circuit_opened, total], 1, #{labels => [DcId]}),
+            St#state{cb_state = open,
+                     cb_failures = N + 1,
+                     cb_opened_at_ms = monotonic_ms()};
+        false ->
+            St#state{cb_failures = N + 1}
+    end;
+cb_record_failure(#state{cb_state = half_open, dc_id = DcId} = St, Reason) ->
+    ?LOG_WARNING(
+       "dc=~w circuit half_open probe failed (reason=~p); back to OPEN",
+       [DcId, Reason]),
+    mtp_metric:count_inc(
+      [?APP, dc_circuit_opened, total], 1, #{labels => [DcId]}),
+    St#state{cb_state = open,
+             cb_opened_at_ms = monotonic_ms()};
+cb_record_failure(#state{cb_state = open} = St, _Reason) ->
+    %% already open, just refresh the timer
+    St#state{cb_opened_at_ms = monotonic_ms()}.
+
+cb_record_success(#state{cb_state = closed, cb_failures = 0} = St) ->
+    St;
+cb_record_success(#state{cb_state = closed} = St) ->
+    %% Reset the failure counter on any successful connect.
+    St#state{cb_failures = 0};
+cb_record_success(#state{cb_state = HalfOrOpen, dc_id = DcId} = St)
+  when HalfOrOpen == half_open; HalfOrOpen == open ->
+    ?LOG_INFO("dc=~w circuit CLOSED after successful probe", [DcId]),
+    mtp_metric:count_inc(
+      [?APP, dc_circuit_closed, total], 1, #{labels => [DcId]}),
+    St#state{cb_state = closed, cb_failures = 0}.
+
+monotonic_ms() ->
+    erlang:monotonic_time(millisecond).

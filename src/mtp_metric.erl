@@ -131,7 +131,18 @@ passive_metrics() ->
                   "(clients_per_dc_connection x active_writers)",
                   [{#{dc => DcId}, NActive * ClientsPerDown}
                    || #{n_downstreams_active := NActive, dc_id := DcId}
-                          <- DownStatus]}]
+                          <- DownStatus]},
+                 %% Circuit breaker state per DC (0=closed/healthy,
+                 %% 1=half_open/probing, 2=open/cooldown). Use this as the
+                 %% canonical signal for DC health alerts.
+                 {gauge, [?APP, dc_circuit_state],
+                  "Circuit breaker state per DC: 0=closed, 1=half_open, 2=open",
+                  [{#{dc => DcId}, cb_state_to_int(maps:get(cb_state, S, closed))}
+                   || #{dc_id := DcId} = S <- DownStatus]},
+                 {gauge, [?APP, dc_circuit_failures],
+                  "Consecutive connect failures since the breaker last closed",
+                  [{#{dc => DcId}, maps:get(cb_failures, S, 0)}
+                   || #{dc_id := DcId} = S <- DownStatus]}]
         end,
     RanchGauge =
         case Role of
@@ -194,6 +205,11 @@ fmt_coord(F) when is_float(F) ->
         true -> integer_to_binary(trunc(F));
         false -> float_to_binary(F, [{decimals, 1}])
     end.
+
+cb_state_to_int(closed) -> 0;
+cb_state_to_int(half_open) -> 1;
+cb_state_to_int(open) -> 2;
+cb_state_to_int(_) -> 0.
 
 -spec active_metrics() -> [{metric_type(), metric_name(), metric_doc(), Opts}]
                               when
@@ -309,6 +325,19 @@ active_metrics() ->
      {count, [?APP, me_seq_mismatch, total],
       "mtp_full transport: incoming packet sequence number out of order",
       #{labels => []}},
+     {count, [?APP, me_idle_recovery, total],
+      "Downstream socket force-closed by idle watchdog after no traffic; "
+      "upstreams are migrated to a healthy connection",
+      #{labels => [dc_id]}},
+
+     %% ===== DC circuit breaker counters =====
+     {count, [?APP, dc_circuit_opened, total],
+      "Circuit breaker opened (or re-opened from half_open) for a DC; "
+      "no new connection attempts for the cooldown window",
+      #{labels => [dc_id]}},
+     {count, [?APP, dc_circuit_closed, total],
+      "Circuit breaker closed for a DC after a successful probe attempt",
+      #{labels => [dc_id]}},
 
      %% Per-session message and byte counters keyed by the first 4 hex
      %% characters (2 bytes / 16 bits) of the MTProto auth_key_id.
