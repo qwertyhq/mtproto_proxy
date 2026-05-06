@@ -205,6 +205,9 @@ handle_info(handshake_timeout, #state{stage = Stage, dc_id = DcId} = St) ->
             %% (so, handshake completed exactly at deadline time)
             {noreply, St};
         _ ->
+            mtp_metric:count_inc(
+              [mtproto_proxy, me_handshake_timeout, total], 1,
+              #{labels => [DcId]}),
             {stop, {downstream_handshake_timeout, DcId, Stage}, St}
     end.
 
@@ -325,7 +328,11 @@ handle_rpc({close_ext, ConnId}, St) ->
     end;
 handle_rpc({simple_ack, ConnId, Confirm}, S) ->
     up_send({simple_ack, self(), Confirm}, ConnId, S);
-handle_rpc({ping, PingId}, S) ->
+handle_rpc({ping, PingId}, #state{dc_id = DcId} = S) ->
+    %% Telegram middle-end periodically pings to keep connection healthy.
+    %% We respond pong; track for "ME Keepalive" panel.
+    mtp_metric:count_inc([mtproto_proxy, me_keepalive_received, total], 1,
+                          #{labels => [DcId]}),
     {ok, S1} = down_send(mtp_rpc:encode_packet({pong, PingId}, undefined), S),
     S1;
 handle_rpc({unknown, Tag, Tail}, S) ->

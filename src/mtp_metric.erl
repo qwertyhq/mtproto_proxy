@@ -110,7 +110,34 @@ passive_metrics() ->
                   [{#{listener => H}, maps:get(all_connections, P)}
                    || {H, P} <- mtproto_proxy_app:mtp_listeners()]}]
         end,
-    DcGauges ++ RanchGauge.
+    %% Distinct-IP gauges from mtp_unique_users (front role only;
+    %% same place as the listener — `mtp_unique_users` lives there).
+    UniqueUsersGauges =
+        case Role of
+            back -> [];
+            _ ->
+                CountryCounts = mtp_unique_users:country_counts(),
+                CountryEntries = [{#{country => CC}, N}
+                                  || {CC, N} <- maps:to_list(CountryCounts)],
+                [{gauge, [?APP, unique_users_5m],
+                  "Distinct client IPs seen in the last 5 minutes",
+                  [{#{}, mtp_unique_users:current_count()}]},
+                 {gauge, [?APP, unique_users_total],
+                  "Distinct client IPs seen since proxy startup",
+                  [{#{}, mtp_unique_users:total_count()}]},
+                 {gauge, [?APP, unique_auth_keys_5m],
+                  "Distinct MTProto auth_key_ids in the last 5 minutes "
+                  "(closer to real-user count than IPs - Telegram opens 3-5 "
+                  "TCP conns per session)",
+                  [{#{}, mtp_unique_users:auth_current_count()}]},
+                 {gauge, [?APP, unique_auth_keys_total],
+                  "Distinct MTProto auth_key_ids since proxy startup",
+                  [{#{}, mtp_unique_users:auth_total_count()}]},
+                 {gauge, [?APP, geo_country],
+                  "Distinct client IPs (last 5min) broken down by country",
+                  CountryEntries}]
+        end,
+    DcGauges ++ RanchGauge ++ UniqueUsersGauges.
 
 -spec active_metrics() -> [{metric_type(), metric_name(), metric_doc(), Opts}]
                               when
@@ -209,5 +236,21 @@ active_metrics() ->
 
      {count, [?APP, downstream_migration, total],
       "Count of client migrations to a new downstream connection",
-      #{labels => [listener, dc_id, result]}}
+      #{labels => [listener, dc_id, result]}},
+
+     %% ===== Middle-end (downstream) health counters =====
+     %% Maps cleanly to the equivalent telemt panels; ME = "middle end" =
+     %% the proxy<->Telegram-DC connection layer.
+     {count, [?APP, me_handshake_timeout, total],
+      "Downstream handshake to Telegram DC timed out before completion",
+      #{labels => [dc_id]}},
+     {count, [?APP, me_keepalive_received, total],
+      "Ping from Telegram middle-end answered with pong (keepalive)",
+      #{labels => [dc_id]}},
+     {count, [?APP, me_crc_mismatch, total],
+      "mtp_full transport: incoming packet CRC32 did not match",
+      #{labels => []}},
+     {count, [?APP, me_seq_mismatch, total],
+      "mtp_full transport: incoming packet sequence number out of order",
+      #{labels => []}}
     ].

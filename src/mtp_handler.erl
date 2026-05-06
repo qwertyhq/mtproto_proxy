@@ -58,7 +58,12 @@
          last_queue_check :: integer(),
          srv_error_filter :: first | on | off,
          front_sock = undefined :: gen_tcp:socket() | undefined,
-         hello_acc = <<>> :: binary()}).
+         hello_acc = <<>> :: binary(),
+         %% MTProto auth_key_id snapshot — captured once from the first
+         %% decoded client packet for unique-user tracking. `undefined'
+         %% before capture, `<<0:64>>' for unauthenticated handshake
+         %% traffic, `<<KeyId:64/little>>' for established sessions.
+         auth_key_id = undefined :: undefined | binary()}).
 
 -type transport() :: module().
 -type stage() :: init | tls_hello | tunnel | fronting.
@@ -103,6 +108,7 @@ init({Socket, Transport, [Name, Secret, Tag]}) ->
     mtp_metric:count_inc([?APP, in_connection, total], 1, #{labels => [Name]}),
     case Transport:peername(Socket) of
         {ok, {Ip, Port}} ->
+            mtp_unique_users:track(Ip),
             ?LOG_INFO("~s: new connection ~s:~p", [Name, inet:ntoa(Ip), Port]),
             {TimeoutKey, TimeoutDefault} = state_timeout(init),
             Timer = gen_timeout:new(
@@ -347,7 +353,8 @@ handle_upstream_data(Bin, #state{stage = tunnel,
                     [?APP, tg_packet_size, bytes],
                     byte_size(Decoded),
                     #{labels => [upstream_to_downstream]}),
-                  {ok, S2} = down_send(Decoded, S1#state{codec = Codec1}),
+                  S1a = maybe_capture_auth_key(Decoded, S1),
+                  {ok, S2} = down_send(Decoded, S1a#state{codec = Codec1}),
                   {S2, S2#state.codec}
           end, S, Bin, UpCodec),
     {ok, S3#state{codec = UpCodec1}};
@@ -627,6 +634,29 @@ up_send_raw(Data, #state{sock = Sock,
                               throw({stop, normal, S})
                       end
               end, #{labels => [Listener]}).
+
+%% @private
+%% Inspect the first decoded MTProto packet of a session and snapshot its
+%% auth_key_id (the leading 8 bytes, little-endian) into the connection
+%% state. Subsequent packets are skipped — the auth_key_id is stable for
+%% the life of the upstream session.
+%%
+%% A nonzero value is reported to `mtp_unique_users` so we can count
+%% unique Telegram sessions, which is closer to "real users" than IPs
+%% (Telegram opens 3-5 TCP connections per client).
+maybe_capture_auth_key(_Bin, #state{auth_key_id = K} = S) when K =/= undefined ->
+    S;
+maybe_capture_auth_key(<<0:64/little, _/binary>>, S) ->
+    %% Unauthenticated handshake (rsa key exchange). Don't track yet,
+    %% but mark as seen so we don't keep re-checking every packet.
+    S#state{auth_key_id = <<0:64>>};
+maybe_capture_auth_key(<<KeyId:64/little, _/binary>>, S) when KeyId =/= 0 ->
+    KeyIdBin = <<KeyId:64/little>>,
+    catch mtp_unique_users:track_auth(KeyIdBin),
+    S#state{auth_key_id = KeyIdBin};
+maybe_capture_auth_key(_Other, S) ->
+    %% Packet too short to read 8 bytes — leave for the next iteration.
+    S.
 
 down_send(Packet, #state{down = Down, listener = Listener, dc_id = Dc} = S) ->
     %% ?LOG_DEBUG(">Down: ~p", [Packet]),

@@ -32,9 +32,7 @@
 %%====================================================================
 start(_StartType, _StartArgs) ->
     Res = {ok, _} = mtproto_proxy_sup:start_link(),
-    report("+++++++++++++++++++++++++++++++++++++++~n"
-           "🇺🇦 Stand with Ukraine! Glory to the heroes! 🇺🇦~n"
-           "Erlang MTProto proxy by @seriyps https://github.com/seriyps/mtproto_proxy~n", []),
+    report("Erlang MTProto proxy by @seriyps https://github.com/seriyps/mtproto_proxy~n", []),
     Role = node_role(),
     case Role of
         front ->
@@ -45,7 +43,26 @@ start(_StartType, _StartArgs) ->
         back -> ok;
         _    -> [start_proxy(Where) || Where <- application:get_env(?APP, ports, [])]
     end,
+    maybe_init_metric_backend(),
     Res.
+
+%% If `metric_backend` is configured to a module that exports `init/0`,
+%% call it here so backends like `mtp_prometheus_metric` can register
+%% metrics and start their HTTP exposer once everything else is up.
+maybe_init_metric_backend() ->
+    case application:get_env(?APP, metric_backend) of
+        {ok, Mod} when is_atom(Mod), Mod =/= false, Mod =/= undefined ->
+            case erlang:function_exported(Mod, init, 0) of
+                true ->
+                    try Mod:init()
+                    catch C:E:S ->
+                        ?LOG_WARNING("metric_backend ~p init failed: ~p:~p~n~p",
+                                     [Mod, C, E, S])
+                    end;
+                false -> ok
+            end;
+        _ -> ok
+    end.
 
 
 prep_stop(State) ->

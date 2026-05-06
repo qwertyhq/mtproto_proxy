@@ -50,16 +50,25 @@ try_decode_packet(<<Len:32/little, PktSeqNo:32/signed-little, Tail/binary>>,
         orelse error({wrong_alignement, Len}),
     ((?MIN_MSG_LEN =< Len) and (Len =< ?MAX_MSG_LEN))
         orelse error({wrong_msg_len, Len}),
-    (SeqNo == PktSeqNo)
-        orelse error({wrong_seq_no, SeqNo, PktSeqNo}),
+    case SeqNo == PktSeqNo of
+        true -> ok;
+        false ->
+            mtp_metric:count_inc([mtproto_proxy, me_seq_mismatch, total], 1, #{}),
+            error({wrong_seq_no, SeqNo, PktSeqNo})
+    end,
     BodyLen = Len - 4 - 4 - 4,
     case Tail of
         <<Body:BodyLen/binary, CRC:32/little, Rest/binary>> ->
             case CheckCRC of
                 true ->
                     PacketCrc = erlang:crc32([<<Len:32/little, PktSeqNo:32/little>> | Body]),
-                    (CRC == PacketCrc)
-                        orelse error({wrong_checksum, CRC, PacketCrc});
+                    case CRC == PacketCrc of
+                        true -> ok;
+                        false ->
+                            mtp_metric:count_inc(
+                              [mtproto_proxy, me_crc_mismatch, total], 1, #{}),
+                            error({wrong_checksum, CRC, PacketCrc})
+                    end;
                 false ->
                     ok
             end,

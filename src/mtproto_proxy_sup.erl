@@ -57,7 +57,9 @@ children(front) ->
      #{id => mtp_policy_table,
        start => {mtp_policy_table, start_link, []}},
      #{id => mtp_policy_counter,
-       start => {mtp_policy_counter, start_link, []}}];
+       start => {mtp_policy_counter, start_link, []}},
+     #{id => mtp_unique_users,
+       start => {mtp_unique_users, start_link, []}}];
 children(back) ->
     [#{id => mtp_down_conn_sup,
        type => supervisor,
