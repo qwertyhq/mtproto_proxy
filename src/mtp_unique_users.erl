@@ -25,6 +25,7 @@
          current_count/0,
          total_count/0,
          country_counts/0,
+         city_grid_counts/0,
          auth_current_count/0,
          auth_total_count/0]).
 
@@ -36,9 +37,13 @@
 -define(TOTAL_KEY, '$total').
 -define(WINDOW_SEC_DEFAULT, 300).      % 5-minute sliding window
 -define(SWEEP_INTERVAL_MS, 30000).     % prune every 30 seconds
--define(GEO_DB, country).
+-define(GEO_DB, city).
 -define(GEO_DEFAULT_URL,
-        "https://raw.githubusercontent.com/P3TERX/GeoLite.mmdb/download/GeoLite2-Country.mmdb").
+        "https://raw.githubusercontent.com/P3TERX/GeoLite.mmdb/download/GeoLite2-City.mmdb").
+%% Round lat/lon to this resolution (degrees) before using as a
+%% Prometheus label. 1.0 ≈ ~110 km grid; populated cells worldwide
+%% stay in the low thousands, which is safe cardinality.
+-define(GEO_GRID_DEG, 1.0).
 
 -record(state, {window_sec :: pos_integer()}).
 
@@ -53,13 +58,15 @@ start_link() ->
 -spec track(inet:ip_address() | binary() | string()) -> ok.
 track(IP) ->
     Now = erlang:system_time(second),
-    Country = lookup_country(IP),
+    {Country, Cell} = lookup_geo(IP),
+    Row = {IP, Now, Country, Cell},
     try
-        case ets:insert_new(?TABLE, {IP, Now, Country}) of
+        case ets:insert_new(?TABLE, Row) of
             true ->
-                ets:update_counter(?TABLE, ?TOTAL_KEY, 1, {?TOTAL_KEY, 0, undefined});
+                ets:update_counter(?TABLE, ?TOTAL_KEY, 1,
+                                   {?TOTAL_KEY, 0, undefined, undefined});
             false ->
-                ets:insert(?TABLE, {IP, Now, Country})
+                ets:insert(?TABLE, Row)
         end,
         ok
     catch _:_ -> ok
@@ -120,7 +127,7 @@ current_count() ->
 -spec total_count() -> non_neg_integer().
 total_count() ->
     case ets:lookup(?TABLE, ?TOTAL_KEY) of
-        [{_, N, _}] -> N;
+        [Row] -> element(2, Row);   %% counter is always the 2nd element
         [] -> 0
     end.
 
@@ -130,13 +137,31 @@ total_count() ->
 country_counts() ->
     try
         ets:foldl(
-          fun({Key, _LastSeen, Country}, Acc) when Key =/= ?TOTAL_KEY ->
+          fun({Key, _LastSeen, Country, _Cell}, Acc) when Key =/= ?TOTAL_KEY ->
                   CC = case Country of
-                           undefined -> <<"??">>;
                            B when is_binary(B) -> B;
                            _ -> <<"??">>
                        end,
                   maps:update_with(CC, fun(V) -> V + 1 end, 1, Acc);
+             (_, Acc) -> Acc
+          end, #{}, ?TABLE)
+    catch _:_ -> #{}
+    end.
+
+%% @doc Distribution of distinct IPs by lat/lon grid cell. Returns map
+%% `{LatGrid, LonGrid} => Count' where LatGrid/LonGrid are floats
+%% rounded to ?GEO_GRID_DEG.
+-spec city_grid_counts() -> #{{float(), float()} => non_neg_integer()}.
+city_grid_counts() ->
+    try
+        ets:foldl(
+          fun({Key, _LastSeen, _Country, Cell}, Acc) when Key =/= ?TOTAL_KEY ->
+                  case Cell of
+                      {Lat, Lon} when is_number(Lat), is_number(Lon) ->
+                          maps:update_with({Lat, Lon},
+                                           fun(V) -> V + 1 end, 1, Acc);
+                      _ -> Acc
+                  end;
              (_, Acc) -> Acc
           end, #{}, ?TABLE)
     catch _:_ -> #{}
@@ -167,9 +192,9 @@ handle_cast(_Msg, State) ->
 
 handle_info(sweep, #state{window_sec = Window} = State) ->
     Cutoff = erlang:system_time(second) - Window,
-    %% IP table: 3-tuple {IP, LastSeen, Country}.
+    %% IP table: 4-tuple {IP, LastSeen, Country, Cell}.
     ets:select_delete(?TABLE,
-                      [{{'$1', '$2', '_'},
+                      [{{'$1', '$2', '_', '_'},
                         [{'<', '$2', Cutoff}, {'/=', '$1', ?TOTAL_KEY}],
                         [true]}]),
     %% Auth-key table: 2-tuple {KeyId, LastSeen}.
@@ -207,26 +232,39 @@ start_geoip() ->
     catch _:_ -> ok
     end.
 
-lookup_country({_,_,_,_} = Ip4) ->
-    do_lookup(Ip4);
-lookup_country({_,_,_,_,_,_,_,_} = Ip6) ->
-    do_lookup(Ip6);
-lookup_country(_) ->
-    <<"??">>.
+%% Returns `{CountryCode :: binary(), {LatGrid :: float(), LonGrid :: float()} | undefined}'.
+%% Country code is `<<"??">>' if unresolved; cell is `undefined' if the
+%% record had no location field (e.g. anonymous proxies, satellite ISPs).
+lookup_geo({_,_,_,_} = Ip4) -> do_lookup(Ip4);
+lookup_geo({_,_,_,_,_,_,_,_} = Ip6) -> do_lookup(Ip6);
+lookup_geo(_) -> {<<"??">>, undefined}.
 
 do_lookup(Ip) ->
     try
         case locus:lookup(?GEO_DB, Ip) of
-            {ok, #{<<"country">> := #{<<"iso_code">> := Code}}} ->
-                Code;
-            {ok, _Other} ->
-                <<"??">>;
+            {ok, Record} ->
+                {extract_country(Record), extract_cell(Record)};
             _ ->
-                <<"??">>
+                {<<"??">>, undefined}
         end
     catch _:_ ->
-            <<"??">>
+            {<<"??">>, undefined}
     end.
+
+extract_country(#{<<"country">> := #{<<"iso_code">> := Code}}) -> Code;
+extract_country(_) -> <<"??">>.
+
+extract_cell(#{<<"location">> :=
+                   #{<<"latitude">> := Lat, <<"longitude">> := Lon}})
+  when is_number(Lat), is_number(Lon) ->
+    {grid(Lat), grid(Lon)};
+extract_cell(_) -> undefined.
+
+grid(X) ->
+    %% Round X to nearest ?GEO_GRID_DEG; keep one decimal place to avoid
+    %% noisy float text in label values.
+    G = ?GEO_GRID_DEG,
+    erlang:float(round(X / G) * G).
 
 schedule_sweep() ->
     erlang:send_after(?SWEEP_INTERVAL_MS, self(), sweep).

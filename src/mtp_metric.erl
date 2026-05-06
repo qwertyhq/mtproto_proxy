@@ -119,6 +119,10 @@ passive_metrics() ->
                 CountryCounts = mtp_unique_users:country_counts(),
                 CountryEntries = [{#{country => CC}, N}
                                   || {CC, N} <- maps:to_list(CountryCounts)],
+                CityGrids = mtp_unique_users:city_grid_counts(),
+                CityEntries = [{#{lat => fmt_coord(Lat),
+                                  lon => fmt_coord(Lon)}, N}
+                               || {{Lat, Lon}, N} <- maps:to_list(CityGrids)],
                 [{gauge, [?APP, unique_users_5m],
                   "Distinct client IPs seen in the last 5 minutes",
                   [{#{}, mtp_unique_users:current_count()}]},
@@ -135,9 +139,22 @@ passive_metrics() ->
                   [{#{}, mtp_unique_users:auth_total_count()}]},
                  {gauge, [?APP, geo_country],
                   "Distinct client IPs (last 5min) broken down by country",
-                  CountryEntries}]
+                  CountryEntries},
+                 {gauge, [?APP, geo_city_grid],
+                  "Distinct client IPs (last 5min) by lat/lon grid cell "
+                  "(rounded to ~110km). Use lat/lon labels as Grafana "
+                  "geomap data points.",
+                  CityEntries}]
         end,
     DcGauges ++ RanchGauge ++ UniqueUsersGauges.
+
+%% Format a float coordinate as a label-friendly binary, dropping the
+%% trailing ".0" when it's a whole number ("55" not "55.0").
+fmt_coord(F) when is_float(F) ->
+    case trunc(F) == F of
+        true -> integer_to_binary(trunc(F));
+        false -> float_to_binary(F, [{decimals, 1}])
+    end.
 
 -spec active_metrics() -> [{metric_type(), metric_name(), metric_doc(), Opts}]
                               when
