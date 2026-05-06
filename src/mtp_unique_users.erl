@@ -22,12 +22,14 @@
 -export([start_link/0,
          track/1,
          track_auth/1,
+         track_auth/2,
          current_count/0,
          total_count/0,
          country_counts/0,
          city_grid_counts/0,
          auth_current_count/0,
-         auth_total_count/0]).
+         auth_total_count/0,
+         auth_unique_ips_count/0]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3]).
@@ -72,18 +74,27 @@ track(IP) ->
     catch _:_ -> ok
     end.
 
-%% @doc Record an MTProto auth_key_id sighting. Auth_key_ids identify
-%% Telegram sessions (1 per account-on-device-on-DC), so this is much
-%% closer to "real user" semantics than counting IPs.
+%% @doc Record an MTProto auth_key_id sighting without an IP. Used by
+%% legacy call sites; new ones should call `track_auth/2`.
 -spec track_auth(binary()) -> ok.
-track_auth(KeyId) when is_binary(KeyId) ->
+track_auth(KeyId) -> track_auth(KeyId, undefined).
+
+%% @doc Record an MTProto auth_key_id sighting attributed to a client
+%% IP. Auth_key_ids identify per-DC Telegram sessions (a single client
+%% holds one per DC1..DC5), so the raw count is ~5x the user count.
+%% By co-storing the source IP we can answer the "how many distinct
+%% clients" question independent of the DC fan-out — see
+%% `auth_unique_ips_count/0`.
+-spec track_auth(binary(), inet:ip_address() | undefined) -> ok.
+track_auth(KeyId, Ip) when is_binary(KeyId) ->
     Now = erlang:system_time(second),
     try
-        case ets:insert_new(?AUTH_TABLE, {KeyId, Now}) of
+        case ets:insert_new(?AUTH_TABLE, {KeyId, Now, Ip}) of
             true ->
-                ets:update_counter(?AUTH_TABLE, ?TOTAL_KEY, 1, {?TOTAL_KEY, 0});
+                ets:update_counter(?AUTH_TABLE, ?TOTAL_KEY, 1,
+                                   {?TOTAL_KEY, 0, undefined});
             false ->
-                ets:insert(?AUTH_TABLE, {KeyId, Now})
+                ets:insert(?AUTH_TABLE, {KeyId, Now, Ip})
         end,
         ok
     catch _:_ -> ok
@@ -106,8 +117,26 @@ auth_current_count() ->
 -spec auth_total_count() -> non_neg_integer().
 auth_total_count() ->
     case ets:lookup(?AUTH_TABLE, ?TOTAL_KEY) of
-        [{_, N}] -> N;
+        [Row] -> element(2, Row);
         [] -> 0
+    end.
+
+%% @doc Distinct client IPs that have at least one MTProto session in
+%% the sliding window. Collapses the per-DC fan-out (one auth_key per
+%% DC1..DC5) and excludes scanners/bots that connect TCP but never
+%% complete a handshake. Closest server-side approximation to the
+%% "users online" figure that @MTProxybot reports.
+-spec auth_unique_ips_count() -> non_neg_integer().
+auth_unique_ips_count() ->
+    try
+        Set = ets:foldl(
+                fun({Key, _LastSeen, Ip}, Acc) when Key =/= ?TOTAL_KEY,
+                                                    Ip =/= undefined ->
+                        sets:add_element(Ip, Acc);
+                   (_, Acc) -> Acc
+                end, sets:new([{version, 2}]), ?AUTH_TABLE),
+        sets:size(Set)
+    catch _:_ -> 0
     end.
 
 %% @doc Number of distinct IPs seen within the sliding window.
@@ -197,9 +226,9 @@ handle_info(sweep, #state{window_sec = Window} = State) ->
                       [{{'$1', '$2', '_', '_'},
                         [{'<', '$2', Cutoff}, {'/=', '$1', ?TOTAL_KEY}],
                         [true]}]),
-    %% Auth-key table: 2-tuple {KeyId, LastSeen}.
+    %% Auth-key table: 3-tuple {KeyId, LastSeen, Ip}.
     ets:select_delete(?AUTH_TABLE,
-                      [{{'$1', '$2'},
+                      [{{'$1', '$2', '_'},
                         [{'<', '$2', Cutoff}, {'/=', '$1', ?TOTAL_KEY}],
                         [true]}]),
     schedule_sweep(),

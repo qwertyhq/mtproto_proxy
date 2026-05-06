@@ -650,7 +650,7 @@ maybe_capture_auth_key(<<KeyId:64/little, _/binary>> = Bin,
             %% so we don't keep re-checking, but skip user-level metrics.
             S#state{auth_key_id = KeyIdBin};
         _ ->
-            catch mtp_unique_users:track_auth(KeyIdBin),
+            catch mtp_unique_users:track_auth(KeyIdBin, ip_of(S)),
             count_user_packet(KeyIdBin, byte_size(Bin)),
             S#state{auth_key_id = KeyIdBin}
     end;
@@ -663,7 +663,7 @@ maybe_capture_auth_key(Bin, #state{auth_key_id = <<0:64>>} = S)
         0 -> S;
         _ ->
             KeyIdBin = <<KeyId:64/little>>,
-            catch mtp_unique_users:track_auth(KeyIdBin),
+            catch mtp_unique_users:track_auth(KeyIdBin, ip_of(S)),
             count_user_packet(KeyIdBin, byte_size(Bin)),
             S#state{auth_key_id = KeyIdBin}
     end;
@@ -673,6 +673,9 @@ maybe_capture_auth_key(Bin, #state{auth_key_id = KeyIdBin} = S)
     S;
 maybe_capture_auth_key(_Other, S) ->
     S.
+
+ip_of(#state{addr = {Ip, _}}) -> Ip;
+ip_of(_) -> undefined.
 
 count_user_packet(<<Prefix:16, _/binary>>, Bytes) ->
     %% First 4 hex chars of the auth_key_id as a session bucket.

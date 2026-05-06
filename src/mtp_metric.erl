@@ -169,6 +169,13 @@ passive_metrics() ->
                  {gauge, [?APP, unique_auth_keys_total],
                   "Distinct MTProto auth_key_ids since proxy startup",
                   [{#{}, mtp_unique_users:auth_total_count()}]},
+                 {gauge, [?APP, real_users_5m],
+                  "Distinct client IPs with at least one MTProto session in "
+                  "the last 5 minutes. Collapses the per-DC fan-out (each "
+                  "client holds 1 auth_key per DC1..DC5) and excludes "
+                  "scanners that never complete a handshake. Closest "
+                  "server-side approximation of @MTProxybot's daily count.",
+                  [{#{}, mtp_unique_users:auth_unique_ips_count()}]},
                  {gauge, [?APP, geo_country],
                   "Distinct client IPs (last 5min) broken down by country",
                   CountryEntries},
