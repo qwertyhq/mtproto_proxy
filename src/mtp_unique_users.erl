@@ -19,6 +19,8 @@
 -module(mtp_unique_users).
 -behaviour(gen_server).
 
+-include_lib("kernel/include/logger.hrl").
+
 -export([start_link/0,
          track/1,
          track_auth/1,
@@ -39,6 +41,10 @@
 -define(TOTAL_KEY, '$total').
 -define(WINDOW_SEC_DEFAULT, 300).      % 5-minute sliding window
 -define(SWEEP_INTERVAL_MS, 30000).     % prune every 30 seconds
+-define(PERSIST_INTERVAL_MS, 60000).   % flush totals to disk every minute
+-define(STATE_DIR_DEFAULT, "/data").
+-define(STATE_FILE, "unique_users_state.bin").
+-define(STATE_VERSION, 1).
 -define(GEO_DB, city).
 -define(GEO_DEFAULT_URL,
         "https://raw.githubusercontent.com/P3TERX/GeoLite.mmdb/download/GeoLite2-City.mmdb").
@@ -47,7 +53,8 @@
 %% stay in the low thousands, which is safe cardinality.
 -define(GEO_GRID_DEG, 1.0).
 
--record(state, {window_sec :: pos_integer()}).
+-record(state, {window_sec :: pos_integer(),
+                state_path :: string() | undefined}).
 
 %%====================================================================
 %% Public API
@@ -209,9 +216,12 @@ init([]) ->
     ets:new(?AUTH_TABLE, [named_table, public, set,
                           {write_concurrency, true},
                           {read_concurrency, true}]),
+    StatePath = state_path(),
+    restore_totals(StatePath),
     start_geoip(),
     schedule_sweep(),
-    {ok, #state{window_sec = Window}}.
+    schedule_persist(),
+    {ok, #state{window_sec = Window, state_path = StatePath}}.
 
 handle_call(_Req, _From, State) ->
     {reply, ok, State}.
@@ -233,10 +243,17 @@ handle_info(sweep, #state{window_sec = Window} = State) ->
                         [true]}]),
     schedule_sweep(),
     {noreply, State};
+handle_info(persist, #state{state_path = Path} = State) ->
+    persist_totals(Path),
+    schedule_persist(),
+    {noreply, State};
 handle_info(_Info, State) ->
     {noreply, State}.
 
-terminate(_Reason, _State) ->
+terminate(_Reason, #state{state_path = Path}) ->
+    %% Final flush so monotonic counters survive a clean shutdown
+    %% even between persist ticks.
+    persist_totals(Path),
     ok.
 
 code_change(_Old, State, _Extra) ->
@@ -297,3 +314,84 @@ grid(X) ->
 
 schedule_sweep() ->
     erlang:send_after(?SWEEP_INTERVAL_MS, self(), sweep).
+
+schedule_persist() ->
+    erlang:send_after(?PERSIST_INTERVAL_MS, self(), persist).
+
+%%====================================================================
+%% Internal: persistent monotonic counters
+%%====================================================================
+%% We persist only the cumulative totals (distinct IPs and auth_key_ids
+%% seen since first start). The 5-minute sliding window is intentionally
+%% NOT persisted — it would be stale on restart anyway and the sweep
+%% would prune it within minutes.
+
+state_path() ->
+    Dir = application:get_env(mtproto_proxy, state_dir, ?STATE_DIR_DEFAULT),
+    case ensure_dir(Dir) of
+        ok -> filename:join(Dir, ?STATE_FILE);
+        {error, Reason} ->
+            ?LOG_WARNING(
+               "mtp_unique_users: state dir ~s not usable (~p); "
+               "monotonic counters will reset on restart", [Dir, Reason]),
+            undefined
+    end.
+
+ensure_dir(Dir) ->
+    case filelib:ensure_dir(filename:join(Dir, "x")) of
+        ok ->
+            case file:make_dir(Dir) of
+                ok -> ok;
+                {error, eexist} -> ok;
+                {error, _} = E -> E
+            end;
+        {error, _} = E -> E
+    end.
+
+restore_totals(undefined) -> ok;
+restore_totals(Path) ->
+    case file:read_file(Path) of
+        {ok, Bin} ->
+            try binary_to_term(Bin) of
+                {state, ?STATE_VERSION, Map} when is_map(Map) ->
+                    IpTotal = maps:get(ip_total, Map, 0),
+                    AuthTotal = maps:get(auth_total, Map, 0),
+                    is_integer(IpTotal) andalso IpTotal > 0 andalso
+                        ets:insert(?TABLE,
+                                   {?TOTAL_KEY, IpTotal, undefined, undefined}),
+                    is_integer(AuthTotal) andalso AuthTotal > 0 andalso
+                        ets:insert(?AUTH_TABLE,
+                                   {?TOTAL_KEY, AuthTotal, undefined}),
+                    ?LOG_INFO(
+                       "mtp_unique_users: restored counters ip_total=~p auth_total=~p",
+                       [IpTotal, AuthTotal]);
+                Other ->
+                    ?LOG_WARNING(
+                       "mtp_unique_users: ignoring incompatible state file: ~p",
+                       [Other])
+            catch _:_ ->
+                    ?LOG_WARNING(
+                       "mtp_unique_users: state file ~s corrupt; ignoring", [Path])
+            end;
+        {error, enoent} -> ok;
+        {error, Reason} ->
+            ?LOG_WARNING(
+               "mtp_unique_users: cannot read state file ~s: ~p", [Path, Reason])
+    end.
+
+persist_totals(undefined) -> ok;
+persist_totals(Path) ->
+    Snapshot = {state, ?STATE_VERSION,
+                #{ip_total => total_count(),
+                  auth_total => auth_total_count(),
+                  written_at => erlang:system_time(second)}},
+    Tmp = Path ++ ".tmp",
+    %% Atomic write: dump to .tmp then rename. Survives kill -9 mid-write.
+    try
+        ok = file:write_file(Tmp, term_to_binary(Snapshot)),
+        ok = file:rename(Tmp, Path)
+    catch _:Reason ->
+            ?LOG_WARNING(
+               "mtp_unique_users: persist failed (~p); will retry next tick",
+               [Reason])
+    end.
