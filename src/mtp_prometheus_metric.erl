@@ -118,12 +118,24 @@ register_active({histogram, Name, Doc, Opts}) ->
 prom_name(Parts) when is_list(Parts) ->
     list_to_atom(lists:flatten(lists:join("_", [atom_to_list(P) || P <- Parts]))).
 
-%% Map an `Extra` map of {LabelKey => LabelValue} into the ordered list
-%% prometheus.erl expects, using the labels we declared at init.
+%% mtp_metric callers pass the `Extra` map in two shapes:
+%%
+%%   1. `#{labels => [Val1, Val2, ...]}' — ordered values, matches the
+%%      `labels' option declared in `mtp_metric:active_metrics/0' (this
+%%      is what every existing call site in seriyps uses).
+%%   2. `#{LabelKey => LabelValue, ...}' — name-keyed values, used by
+%%      `passive_metrics/0' results that are routed back through here.
+%%
+%% Try the explicit ordered-list shape first, then fall back to a
+%% name lookup using the declared label names.
 label_values(Name, Extra) when is_map(Extra) ->
-    LabelMap = persistent_term:get(?LABEL_MAP_KEY, #{}),
-    Labels = maps:get(Name, LabelMap, []),
-    [maps:get(L, Extra, undefined) || L <- Labels];
+    case maps:find(labels, Extra) of
+        {ok, Vs} when is_list(Vs) -> Vs;
+        _ ->
+            LabelMap = persistent_term:get(?LABEL_MAP_KEY, #{}),
+            Labels = maps:get(Name, LabelMap, []),
+            [maps:get(L, Extra, undefined) || L <- Labels]
+    end;
 label_values(_Name, _) ->
     [].
 

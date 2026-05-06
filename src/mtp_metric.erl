@@ -83,6 +83,8 @@ passive_metrics() ->
             front -> [];
             _ ->
                 DownStatus = mtp_config:status(),
+                ClientsPerDown =
+                    application:get_env(?APP, clients_per_dc_connection, 300),
                 [{gauge, [?APP, dc_num_downstreams],
                   "Count of connections to downstream",
                   [{#{dc => DcId}, NDowns}
@@ -99,7 +101,37 @@ passive_metrics() ->
                           dc_id := DcId}) ->
                             [{#{dc => DcId, meter => min}, Min},
                              {#{dc => DcId, meter => max}, Max}]
-                    end, DownStatus)}]
+                    end, DownStatus)},
+                 %% Per-DC writer pool classification, mirroring telemt's
+                 %% "active / warm / draining" semantics. seriyps has no
+                 %% draining state machine, so we expose:
+                 %%   active  - downstream conn with >=1 upstream client
+                 %%   warm    - downstream conn with 0 upstream clients
+                 %%   pending - connection still completing handshake
+                 {gauge, [?APP, dc_writers_active],
+                  "ME writer connections currently routing client traffic "
+                  "(downstreams with >=1 upstream)",
+                  [{#{dc => DcId}, N}
+                   || #{n_downstreams_active := N, dc_id := DcId} <- DownStatus]},
+                 {gauge, [?APP, dc_writers_warm],
+                  "ME writer connections idle but established "
+                  "(downstreams with 0 upstreams)",
+                  [{#{dc => DcId}, N}
+                   || #{n_downstreams_warm := N, dc_id := DcId} <- DownStatus]},
+                 {gauge, [?APP, dc_writers_pending],
+                  "ME writer connections still completing TG handshake",
+                  [{#{dc => DcId}, N}
+                   || #{n_downstreams_pending := N, dc_id := DcId} <- DownStatus]},
+                 %% Soft capacity cap derived from clients_per_dc_connection
+                 %% configuration. Approximates telemt's adaptive floor cap
+                 %% (the upper bound of upstreams the pool will hold before
+                 %% spawning a new downstream).
+                 {gauge, [?APP, dc_floor_active_cap_effective],
+                  "Effective per-DC upstream-capacity floor "
+                  "(clients_per_dc_connection x active_writers)",
+                  [{#{dc => DcId}, NActive * ClientsPerDown}
+                   || #{n_downstreams_active := NActive, dc_id := DcId}
+                          <- DownStatus]}]
         end,
     RanchGauge =
         case Role of
@@ -269,5 +301,17 @@ active_metrics() ->
       #{labels => []}},
      {count, [?APP, me_seq_mismatch, total],
       "mtp_full transport: incoming packet sequence number out of order",
-      #{labels => []}}
+      #{labels => []}},
+
+     %% Per-session message and byte counters keyed by the first 4 hex
+     %% characters (2 bytes / 16 bits) of the MTProto auth_key_id.
+     %% That bucketing keeps cardinality bounded (max 65 536 series, in
+     %% practice a few thousand active) while still letting Grafana
+     %% surface the busiest sessions via topk(20, ...).
+     {count, [?APP, user_msgs, total],
+      "MTProto packets attributed to a session (auth_key_id 16-bit prefix)",
+      #{labels => [key]}},
+     {count, [?APP, user_bytes, total],
+      "Bytes attributed to a session (auth_key_id 16-bit prefix)",
+      #{labels => [key]}}
     ].

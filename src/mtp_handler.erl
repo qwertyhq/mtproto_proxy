@@ -636,27 +636,52 @@ up_send_raw(Data, #state{sock = Sock,
               end, #{labels => [Listener]}).
 
 %% @private
-%% Inspect the first decoded MTProto packet of a session and snapshot its
-%% auth_key_id (the leading 8 bytes, little-endian) into the connection
-%% state. Subsequent packets are skipped — the auth_key_id is stable for
-%% the life of the upstream session.
-%%
-%% A nonzero value is reported to `mtp_unique_users` so we can count
-%% unique Telegram sessions, which is closer to "real users" than IPs
-%% (Telegram opens 3-5 TCP connections per client).
-maybe_capture_auth_key(_Bin, #state{auth_key_id = K} = S) when K =/= undefined ->
-    S;
-maybe_capture_auth_key(<<0:64/little, _/binary>>, S) ->
-    %% Unauthenticated handshake (rsa key exchange). Don't track yet,
-    %% but mark as seen so we don't keep re-checking every packet.
-    S#state{auth_key_id = <<0:64>>};
-maybe_capture_auth_key(<<KeyId:64/little, _/binary>>, S) when KeyId =/= 0 ->
+%% Inspect every decoded MTProto packet of a session: snapshot the
+%% auth_key_id from the first one (the leading 8 bytes, little-endian),
+%% and on every packet bump per-session message/byte counters keyed by
+%% a 16-bit prefix of that id. The auth_key_id itself is stable for the
+%% life of the upstream session.
+maybe_capture_auth_key(<<KeyId:64/little, _/binary>> = Bin,
+                       #state{auth_key_id = undefined} = S) ->
     KeyIdBin = <<KeyId:64/little>>,
-    catch mtp_unique_users:track_auth(KeyIdBin),
-    S#state{auth_key_id = KeyIdBin};
+    case KeyId of
+        0 ->
+            %% Unauthenticated handshake (RSA key exchange). Mark as seen
+            %% so we don't keep re-checking, but skip user-level metrics.
+            S#state{auth_key_id = KeyIdBin};
+        _ ->
+            catch mtp_unique_users:track_auth(KeyIdBin),
+            count_user_packet(KeyIdBin, byte_size(Bin)),
+            S#state{auth_key_id = KeyIdBin}
+    end;
+maybe_capture_auth_key(Bin, #state{auth_key_id = <<0:64>>} = S)
+  when byte_size(Bin) >= 8 ->
+    %% Saw an unauth packet earlier; check if a real key has been
+    %% negotiated by now (it shows up in subsequent packets).
+    <<KeyId:64/little, _/binary>> = Bin,
+    case KeyId of
+        0 -> S;
+        _ ->
+            KeyIdBin = <<KeyId:64/little>>,
+            catch mtp_unique_users:track_auth(KeyIdBin),
+            count_user_packet(KeyIdBin, byte_size(Bin)),
+            S#state{auth_key_id = KeyIdBin}
+    end;
+maybe_capture_auth_key(Bin, #state{auth_key_id = KeyIdBin} = S)
+  when is_binary(KeyIdBin), KeyIdBin =/= <<0:64>> ->
+    count_user_packet(KeyIdBin, byte_size(Bin)),
+    S;
 maybe_capture_auth_key(_Other, S) ->
-    %% Packet too short to read 8 bytes — leave for the next iteration.
     S.
+
+count_user_packet(<<Prefix:16, _/binary>>, Bytes) ->
+    %% First 4 hex chars of the auth_key_id as a session bucket.
+    PrefixHex = list_to_binary(io_lib:format("~4.16.0b", [Prefix])),
+    Labels = #{labels => [PrefixHex]},
+    mtp_metric:count_inc([?APP, user_msgs, total], 1, Labels),
+    mtp_metric:count_inc([?APP, user_bytes, total], Bytes, Labels);
+count_user_packet(_, _) ->
+    ok.
 
 down_send(Packet, #state{down = Down, listener = Listener, dc_id = Dc} = S) ->
     %% ?LOG_DEBUG(">Down: ~p", [Packet]),

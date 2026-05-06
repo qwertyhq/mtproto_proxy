@@ -137,14 +137,24 @@ handle_call(add_connection, _From, State) ->
     {reply, ok, State1};
 handle_call(status, _From, #state{downstreams = Ds,
                                   upstreams = Us,
+                                  pending_downstreams = Pending,
                                   dc_id = DcId} = State) ->
-    {NDowns, NUps, Min, Max} =
+    %% NActive: downstreams with at least one upstream client (routing).
+    %% NWarm:   downstreams with zero upstreams (idle but established).
+    {NDowns, NUps, Min, Max, NActive, NWarm} =
         ds_fold(
-          fun(_Pid, N, {NDowns, NUps, Min, Max}) ->
-                  {NDowns + 1, NUps + N, min(Min, N), max(Max, N)}
-          end, {0, 0, map_size(Us), 0}, Ds),
+          fun(_Pid, N, {NDowns, NUps, Min, Max, NA, NW}) ->
+                  {NA1, NW1} = case N of
+                                   0 -> {NA, NW + 1};
+                                   _ -> {NA + 1, NW}
+                               end,
+                  {NDowns + 1, NUps + N, min(Min, N), max(Max, N), NA1, NW1}
+          end, {0, 0, map_size(Us), 0, 0, 0}, Ds),
     {reply, #{n_downstreams => NDowns,
               n_upstreams => NUps,
+              n_downstreams_active => NActive,
+              n_downstreams_warm => NWarm,
+              n_downstreams_pending => length(Pending),
               min => Min,
               max => Max,
               dc_id => DcId}, State}.
